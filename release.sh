@@ -26,7 +26,7 @@ die() { echo "Errore: $*" >&2; exit 1; }
 command -v gh >/dev/null || die "serve la GitHub CLI (gh)"
 
 HEADER_VERSION=$(grep -m1 -E '^[[:space:]]*\*[[:space:]]*Version:' "$FILE" | awk '{print $NF}')
-CONST_VERSION=$(grep -m1 -E "const VERSION[[:space:]]*=" "$FILE" | sed -E "s/.*'([^']+)'.*/\1/")
+CONST_VERSION=$(grep -m1 -oE "const VERSION[[:space:]]*=[[:space:]]*'[^']+'" "$FILE" | cut -d"'" -f2)
 [ -n "$HEADER_VERSION" ] || die "Version: non trovata nell'intestazione"
 [ "$HEADER_VERSION" = "$CONST_VERSION" ] || die "Version: ($HEADER_VERSION) e const VERSION ($CONST_VERSION) non coincidono"
 TAG="v$HEADER_VERSION"
