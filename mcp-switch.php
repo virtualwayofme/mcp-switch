@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       MCP Switch
  * Description:       Interruttore per l'accesso MCP. OFF di default: application password sospese e route REST MCP bloccate (403). ON temporaneo con spegnimento automatico.
- * Version:           1.1.0
+ * Version:           1.2.0
  * Requires at least: 6.9
  * Requires PHP:      8.0
  * Plugin URI:        https://github.com/virtualwayofme/mcp-switch
@@ -25,6 +25,10 @@
  *
  * Route aggiuntive da bloccare: filtro 'mcp_switch_blocked_route_prefixes'
  * (array di prefissi, es. [ '/mcp', '/elementor/mcp', '/altro/prefisso' ]).
+ *
+ * Plugin MCP: mentre è OFF, i plugin con "MCP" nel nome (e chi li richiede) non
+ * vengono caricati fuori dall'admin. Restano attivi nel database e ripartono da soli
+ * quando MCP è ON. Scelta modificabile in Impostazioni → MCP Switch.
  *
  * Aggiornamenti: due volte al giorno (wp-cron) il plugin controlla l'ultima release
  * su GitHub, verifica la firma Ed25519 del file e, se è valida e la versione è più
@@ -50,8 +54,8 @@ final class MCP_Switch {
 	const NONCE            = 'mcp_switch';
 	const PAGE             = 'mcp-switch';
 	const REST_NS          = 'mcp-switch/v1';
-	const VERSION          = '1.1.0'; // Deve coincidere con "Version:" nell'intestazione.
-	const ACTIONS          = array( 'on', 'extend', 'off', 'save', 'check', 'save_updates' );
+	const VERSION          = '1.2.0'; // Deve coincidere con "Version:" nell'intestazione.
+	const ACTIONS          = array( 'on', 'extend', 'off', 'save', 'check', 'save_updates', 'save_plugins' );
 
 	public static function init(): void {
 		// Blocco principale: application password.
@@ -74,6 +78,7 @@ final class MCP_Switch {
 		add_filter( 'removable_query_args', array( __CLASS__, 'removable_query_args' ) );
 
 		MCP_Switch_Updater::init();
+		MCP_Switch_Plugins::init();
 
 		if ( defined( 'WP_CLI' ) && WP_CLI ) {
 			self::register_cli();
@@ -457,6 +462,16 @@ final class MCP_Switch {
 				MCP_Switch_Updater::set_auto( ! empty( $_POST['auto_update'] ) );
 				$msg = 'save';
 				break;
+			case 'save_plugins':
+				if ( 'POST' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) {
+					wp_die( 'Metodo non consentito.', 405 );
+				}
+				$checked = isset( $_POST['plugins'] ) && is_array( $_POST['plugins'] )
+					? array_map( 'sanitize_text_field', wp_unslash( $_POST['plugins'] ) )
+					: array();
+				MCP_Switch_Plugins::save( ! empty( $_POST['plugins_enabled'] ), $checked );
+				$msg = 'save';
+				break;
 			case 'check':
 				if ( 'POST' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) {
 					wp_die( 'Metodo non consentito.', 405 );
@@ -557,6 +572,7 @@ final class MCP_Switch {
 			'off'      => 'Disattivato',
 			'duration' => 'Durata cambiata',
 			'update'   => 'Plugin aggiornato',
+			'failsafe' => 'Sospensione plugin disattivata da errore',
 		);
 		?>
 		<div class="wrap">
@@ -611,6 +627,8 @@ final class MCP_Switch {
 				<?php submit_button( 'Salva durata' ); ?>
 			</form>
 
+			<?php MCP_Switch_Plugins::render_section(); ?>
+
 			<?php MCP_Switch_Updater::render_section(); ?>
 
 			<h2>Dettagli</h2>
@@ -640,7 +658,7 @@ final class MCP_Switch {
 							$detail = 'fino alle ' . self::time_label( $value );
 						} elseif ( 'duration' === $event ) {
 							$detail = $value . ' h';
-						} elseif ( 'update' === $event ) {
+						} elseif ( in_array( $event, array( 'update', 'failsafe' ), true ) ) {
 							$detail = (string) $raw;
 						}
 						?>
@@ -980,6 +998,372 @@ final class MCP_Switch_Updater {
 			<input type="hidden" name="do" value="check">
 			<?php wp_nonce_field( MCP_Switch::NONCE . '_check' ); ?>
 			<button type="submit" class="button">Controlla e installa ora</button>
+		</form>
+		<?php
+	}
+}
+
+/**
+ * Sospensione dei plugin MCP quando lo switch è OFF.
+ *
+ * I plugin MCP non vengono disattivati nel database: mentre lo switch è OFF
+ * semplicemente non vengono caricati (filtro su active_plugins), su tutte le
+ * richieste tranne l'area admin e WP-CLI. Così si sospendono e riprendono subito,
+ * anche alla scadenza, senza scritture nel database e senza toccare le loro
+ * impostazioni. Nell'admin restano caricati, quindi la pagina Plugin mostra lo
+ * stato reale e attivare/disattivare plugin funziona normalmente.
+ *
+ * Quali plugin: nome, cartella o file contengono "MCP" come parola, oppure
+ * richiedono (Requires Plugins) un plugin sospeso. Si può correggere la scelta
+ * in Impostazioni → MCP Switch.
+ *
+ * Sicurezza: se una richiesta con plugin sospesi termina con un errore fatale di
+ * classe/funzione mancante (un altro plugin dipendeva da un plugin MCP), la
+ * sospensione si disattiva da sola e lo segnala nella pagina impostazioni.
+ */
+final class MCP_Switch_Plugins {
+
+	const OPT_ENABLED  = 'mcp_switch_plugins_enabled';
+	const OPT_INCLUDE  = 'mcp_switch_plugins_include';
+	const OPT_EXCLUDE  = 'mcp_switch_plugins_exclude';
+	const OPT_SCAN     = 'mcp_switch_plugins_scan';
+	const OPT_FAILSAFE = 'mcp_switch_plugins_failsafe';
+	const TOKEN        = '/(?<![a-z0-9])mcp(?![a-z])/i';
+
+	private static bool $filtering   = false;
+	private static ?array $memo_list = null;
+	private static ?array $memo_raw  = null;
+
+	public static function init(): void {
+		if ( self::should_filter() ) {
+			self::$filtering = true;
+			add_filter( 'option_active_plugins', array( __CLASS__, 'filter_active' ), PHP_INT_MAX );
+			add_filter( 'pre_update_option_active_plugins', array( __CLASS__, 'preserve_active' ), PHP_INT_MAX );
+			add_filter( 'site_option_active_sitewide_plugins', array( __CLASS__, 'filter_network' ), PHP_INT_MAX );
+			add_filter( 'pre_update_site_option_active_sitewide_plugins', array( __CLASS__, 'preserve_network' ), PHP_INT_MAX );
+			register_shutdown_function( array( __CLASS__, 'shutdown' ) );
+		}
+
+		// Aggiorna l'elenco dei plugin MCP (legge le intestazioni: solo in admin).
+		add_action( 'load-plugins.php', array( __CLASS__, 'scan' ) );
+		add_action( 'activated_plugin', array( __CLASS__, 'scan' ) );
+		add_action( 'upgrader_process_complete', array( __CLASS__, 'scan' ) );
+		add_filter( 'plugin_row_meta', array( __CLASS__, 'row_meta' ), 10, 2 );
+	}
+
+	public static function enabled(): bool {
+		return (bool) get_option( self::OPT_ENABLED, true ) && ! get_option( self::OPT_FAILSAFE, false );
+	}
+
+	private static function should_filter(): bool {
+		if ( MCP_Switch::is_on() || ! self::enabled() ) {
+			return false;
+		}
+		if ( is_admin() || ( defined( 'WP_CLI' ) && WP_CLI ) ) {
+			return false;
+		}
+		return true;
+	}
+
+	/* ---------- Quali plugin ---------- */
+
+	private static function str_list( $value ): array {
+		return is_array( $value ) ? array_values( array_filter( $value, 'is_string' ) ) : array();
+	}
+
+	public static function slug( string $basename ): string {
+		$dir = dirname( $basename );
+		return '.' === $dir ? basename( $basename, '.php' ) : $dir;
+	}
+
+	/** Motivo per cui il plugin è sospeso in automatico, oppure ''. */
+	public static function auto_reason( string $basename ): string {
+		$scan = get_option( self::OPT_SCAN, array() );
+		if ( preg_match( self::TOKEN, $basename ) ) {
+			return 'cartella o file contiene "MCP"';
+		}
+		if ( in_array( $basename, self::str_list( $scan['names'] ?? array() ), true ) ) {
+			return 'nome contiene "MCP"';
+		}
+		return '';
+	}
+
+	/**
+	 * Plugin da sospendere tra quelli indicati, comprese le dipendenze dichiarate.
+	 *
+	 * @param string[] $basenames Plugin attivi.
+	 * @return string[]
+	 */
+	public static function suspended( array $basenames, bool $overrides = true ): array {
+		$include  = $overrides ? self::str_list( get_option( self::OPT_INCLUDE, array() ) ) : array();
+		$exclude  = $overrides ? self::str_list( get_option( self::OPT_EXCLUDE, array() ) ) : array();
+		$scan     = get_option( self::OPT_SCAN, array() );
+		$requires = is_array( $scan['requires'] ?? null ) ? $scan['requires'] : array();
+
+		$out = array();
+		foreach ( $basenames as $b ) {
+			if ( in_array( $b, $exclude, true ) ) {
+				continue;
+			}
+			if ( in_array( $b, $include, true ) || '' !== self::auto_reason( $b ) ) {
+				$out[ $b ] = true;
+			}
+		}
+		// Chi richiede un plugin sospeso viene sospeso anche lui (fino a 5 livelli).
+		for ( $i = 0; $i < 5; $i++ ) {
+			$slugs   = array_map( array( __CLASS__, 'slug' ), array_keys( $out ) );
+			$changed = false;
+			foreach ( $basenames as $b ) {
+				if ( isset( $out[ $b ] ) || in_array( $b, $exclude, true ) ) {
+					continue;
+				}
+				$deps = self::str_list( $requires[ $b ] ?? array() );
+				if ( array_intersect( $deps, $slugs ) ) {
+					$out[ $b ] = true;
+					$changed   = true;
+				}
+			}
+			if ( ! $changed ) {
+				break;
+			}
+		}
+		return array_keys( $out );
+	}
+
+	/** Legge le intestazioni dei plugin e salva quali hanno "MCP" nel nome e le dipendenze. */
+	public static function scan(): void {
+		if ( ! function_exists( 'get_plugins' ) ) {
+			require_once ABSPATH . 'wp-admin/includes/plugin.php';
+		}
+		$names    = array();
+		$requires = array();
+		foreach ( get_plugins() as $file => $data ) {
+			if ( preg_match( self::TOKEN, (string) ( $data['Name'] ?? '' ) ) ) {
+				$names[] = $file;
+			}
+			$deps = trim( (string) ( $data['RequiresPlugins'] ?? '' ) );
+			if ( '' !== $deps ) {
+				$requires[ $file ] = array_values( array_filter( array_map( 'trim', explode( ',', $deps ) ) ) );
+			}
+		}
+		$new = array(
+			'names'    => $names,
+			'requires' => $requires,
+		);
+		$old = get_option( self::OPT_SCAN, array() );
+		unset( $old['time'] );
+		if ( $old !== $new ) {
+			update_option( self::OPT_SCAN, $new + array( 'time' => time() ), true );
+		}
+	}
+
+	/* ---------- Filtri ---------- */
+
+	private static function raw_active(): array {
+		remove_filter( 'option_active_plugins', array( __CLASS__, 'filter_active' ), PHP_INT_MAX );
+		$raw = get_option( 'active_plugins', array() );
+		add_filter( 'option_active_plugins', array( __CLASS__, 'filter_active' ), PHP_INT_MAX );
+		return self::str_list( $raw );
+	}
+
+	private static function raw_network(): array {
+		if ( ! is_multisite() ) {
+			return array();
+		}
+		remove_filter( 'site_option_active_sitewide_plugins', array( __CLASS__, 'filter_network' ), PHP_INT_MAX );
+		$raw = get_site_option( 'active_sitewide_plugins', array() );
+		add_filter( 'site_option_active_sitewide_plugins', array( __CLASS__, 'filter_network' ), PHP_INT_MAX );
+		return is_array( $raw ) ? $raw : array();
+	}
+
+	private static function suspended_now(): array {
+		$active = self::raw_active();
+		$all    = array_merge( $active, array_keys( self::raw_network() ) );
+		$key    = array( $all, get_option( self::OPT_INCLUDE ), get_option( self::OPT_EXCLUDE ), get_option( self::OPT_SCAN ) );
+		if ( null === self::$memo_list || self::$memo_raw !== $key ) {
+			self::$memo_raw  = $key;
+			self::$memo_list = self::suspended( array_values( array_unique( $all ) ) );
+		}
+		return self::$memo_list;
+	}
+
+	public static function filter_active( $plugins ) {
+		if ( ! is_array( $plugins ) ) {
+			return $plugins;
+		}
+		$hide = self::suspended_now();
+		return array_values( array_filter( $plugins, static fn( $p ) => ! in_array( $p, $hide, true ) ) );
+	}
+
+	public static function filter_network( $plugins ) {
+		if ( ! is_array( $plugins ) ) {
+			return $plugins;
+		}
+		$hide = self::suspended_now();
+		return array_filter( $plugins, static fn( $p ) => ! in_array( $p, $hide, true ), ARRAY_FILTER_USE_KEY );
+	}
+
+	/**
+	 * Se qualcosa salva active_plugins mentre i plugin MCP sono nascosti (es. un
+	 * plugin attivato via REST), rimette nell'elenco quelli nascosti: altrimenti
+	 * verrebbero disattivati davvero.
+	 */
+	public static function preserve_active( $value ) {
+		if ( ! is_array( $value ) ) {
+			return $value;
+		}
+		$hidden = array_intersect( self::raw_active(), self::suspended_now() );
+		return array_values( array_unique( array_merge( $value, $hidden ) ) );
+	}
+
+	public static function preserve_network( $value ) {
+		if ( ! is_array( $value ) ) {
+			return $value;
+		}
+		$hide = self::suspended_now();
+		foreach ( self::raw_network() as $plugin => $time ) {
+			if ( in_array( $plugin, $hide, true ) && ! isset( $value[ $plugin ] ) ) {
+				$value[ $plugin ] = $time;
+			}
+		}
+		return $value;
+	}
+
+	/** Failsafe: un plugin dipendeva da un plugin MCP sospeso → smetto di sospendere. */
+	public static function shutdown(): void {
+		$e = error_get_last();
+		if ( ! $e || ! in_array( $e['type'], array( E_ERROR, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR ), true ) ) {
+			return;
+		}
+		if ( ! preg_match( '/not found|undefined (function|method|constant)/i', (string) $e['message'] ) ) {
+			return;
+		}
+		$msg = substr( (string) $e['message'], 0, 300 );
+		update_option(
+			self::OPT_FAILSAFE,
+			array(
+				't'   => time(),
+				'msg' => $msg,
+			),
+			true
+		);
+		MCP_Switch::log( 'failsafe', $msg );
+	}
+
+	/* ---------- Admin ---------- */
+
+	public static function row_meta( $meta, $file ) {
+		if ( ! is_array( $meta ) || ! current_user_can( MCP_Switch::CAP ) || ! self::enabled() ) {
+			return $meta;
+		}
+		if ( in_array( $file, self::suspended_admin_list(), true ) ) {
+			$meta[] = '<span style="color:#d63638">' . esc_html(
+				MCP_Switch::is_on()
+					? 'MCP Switch: attivo ora, verrà sospeso quando MCP torna OFF'
+					: 'MCP Switch: sospeso (non caricato fuori dall\'admin) finché MCP è OFF'
+			) . '</span>';
+		}
+		return $meta;
+	}
+
+	private static function active_list(): array {
+		$active = self::str_list( get_option( 'active_plugins', array() ) );
+		if ( is_multisite() ) {
+			$network = get_site_option( 'active_sitewide_plugins', array() );
+			$active  = array_merge( $active, is_array( $network ) ? array_keys( $network ) : array() );
+		}
+		return array_values( array_unique( $active ) );
+	}
+
+	private static function suspended_admin_list(): array {
+		if ( null === self::$memo_list ) {
+			self::$memo_list = self::suspended( self::active_list() );
+		}
+		return self::$memo_list;
+	}
+
+	public static function save( bool $enabled, array $checked ): void {
+		update_option( self::OPT_ENABLED, $enabled ? 1 : 0, true );
+		delete_option( self::OPT_FAILSAFE );
+
+		$include = array();
+		$exclude = array();
+		$auto_list = self::suspended( self::active_list(), false );
+		foreach ( self::active_list() as $b ) {
+			$auto = in_array( $b, $auto_list, true );
+			$want = in_array( $b, $checked, true );
+			if ( $want && ! $auto ) {
+				$include[] = $b;
+			} elseif ( ! $want && $auto ) {
+				$exclude[] = $b;
+			}
+		}
+		update_option( self::OPT_INCLUDE, $include, true );
+		update_option( self::OPT_EXCLUDE, $exclude, true );
+		self::$memo_list = null;
+	}
+
+	public static function render_section(): void {
+		self::scan();
+		self::$memo_list = null;
+		if ( ! function_exists( 'get_plugins' ) ) {
+			require_once ABSPATH . 'wp-admin/includes/plugin.php';
+		}
+		$all       = get_plugins();
+		$active    = self::active_list();
+		$suspended = self::suspended_admin_list();
+		$include   = self::str_list( get_option( self::OPT_INCLUDE, array() ) );
+		$exclude   = self::str_list( get_option( self::OPT_EXCLUDE, array() ) );
+		$failsafe  = get_option( self::OPT_FAILSAFE, false );
+		$scan      = get_option( self::OPT_SCAN, array() );
+		$requires  = is_array( $scan['requires'] ?? null ) ? $scan['requires'] : array();
+		usort( $active, static fn( $a, $b ) => ( in_array( $b, $suspended, true ) <=> in_array( $a, $suspended, true ) ) ?: strcasecmp( $a, $b ) );
+		?>
+		<h2>Plugin MCP</h2>
+		<?php if ( is_array( $failsafe ) ) : ?>
+			<div class="notice notice-error inline"><p>
+				La sospensione si è disattivata da sola il <?php echo esc_html( wp_date( 'd/m/Y H:i', (int) ( $failsafe['t'] ?? 0 ) ) ); ?>
+				perché un plugin dipendeva da un plugin MCP sospeso:<br><code><?php echo esc_html( (string) ( $failsafe['msg'] ?? '' ) ); ?></code><br>
+				Togli la spunta al plugin coinvolto (o a chi lo richiede) e salva per riattivarla.
+			</p></div>
+		<?php endif; ?>
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+			<input type="hidden" name="action" value="mcp_switch">
+			<input type="hidden" name="do" value="save_plugins">
+			<?php wp_nonce_field( MCP_Switch::NONCE . '_save_plugins' ); ?>
+			<p>
+				<label>
+					<input type="checkbox" name="plugins_enabled" value="1" <?php checked( (bool) get_option( self::OPT_ENABLED, true ) ); ?>>
+					Quando MCP è OFF, non caricare i plugin selezionati (fuori dall'area admin)
+				</label>
+			</p>
+			<p class="description">Non vengono disattivati: restano attivi e con le loro impostazioni, ma il sito non li carica finché MCP è OFF. Si riprendono da soli quando lo accendi.</p>
+			<table class="widefat striped" style="max-width:760px;margin-top:8px">
+				<thead><tr><th style="width:70px">Sospendi</th><th>Plugin attivo</th><th>Motivo</th></tr></thead>
+				<tbody>
+				<?php foreach ( $active as $b ) : ?>
+					<?php
+					$is     = in_array( $b, $suspended, true );
+					$reason = '';
+					if ( in_array( $b, $include, true ) ) {
+						$reason = 'aggiunto a mano';
+					} elseif ( in_array( $b, $exclude, true ) ) {
+						$reason = 'escluso a mano';
+					} elseif ( '' !== self::auto_reason( $b ) ) {
+						$reason = self::auto_reason( $b );
+					} elseif ( $is ) {
+						$reason = 'richiede ' . implode( ', ', self::str_list( $requires[ $b ] ?? array() ) );
+					}
+					?>
+					<tr>
+						<td><input type="checkbox" name="plugins[]" value="<?php echo esc_attr( $b ); ?>" <?php checked( $is ); ?>></td>
+						<td><strong><?php echo esc_html( (string) ( $all[ $b ]['Name'] ?? $b ) ); ?></strong><br><code><?php echo esc_html( $b ); ?></code></td>
+						<td><?php echo esc_html( $reason ); ?></td>
+					</tr>
+				<?php endforeach; ?>
+				</tbody>
+			</table>
+			<?php submit_button( 'Salva plugin MCP' ); ?>
 		</form>
 		<?php
 	}

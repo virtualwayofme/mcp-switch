@@ -13,6 +13,11 @@ function add_filter( $h, $cb, $p = 10, $n = 1 ) { $GLOBALS['filters'][ $h ] = $c
 function add_action( $h, $cb, $p = 10, $n = 1 ) {}
 function apply_filters( $h, $v ) { return $v; }
 function get_current_user_id() { return 1; }
+function delete_option( $k ) { unset( $GLOBALS['opts'][ $k ] ); return true; }
+function get_site_option( $k, $d = false ) { return $d; }
+function remove_filter( ...$a ) { return true; }
+function is_admin() { return false; }
+function is_multisite() { return false; }
 class WP_REST_Request { public function __construct( public string $r ) {} public function get_route() { return $this->r; } }
 class WP_Error { public function __construct( public $code, public $msg, public $data = null ) {} }
 
@@ -64,6 +69,35 @@ t( 'Durata clamp 0->1', 1 === MCP_Switch::set_duration( 0 ) );
 t( 'Formato tempo', '3 h 00 min' === MCP_Switch::human_remaining( 3 * 3600 - 30 ) && '3 min' === MCP_Switch::human_remaining( 125 ) );
 MCP_Switch::turn_off();
 t( 'OFF manuale', ! MCP_Switch::is_on() );
+
+// Sospensione plugin MCP
+update_option( 'active_plugins', array( 'mcp-adapter/mcp-adapter.php', 'elementor/elementor.php', 'elementor-mcp/elementor-mcp.php', 'wpmcp/wpmcp.php', 'tools/tools.php', 'needs/needs.php', 'litespeed-cache/litespeed-cache.php', 'MCP_Tools.php' ) );
+update_option( 'mcp_switch_plugins_scan', array( 'names' => array( 'tools/tools.php' ), 'requires' => array( 'needs/needs.php' => array( 'mcp-adapter' ) ) ) );
+$f = MCP_Switch_Plugins::filter_active( get_option( 'active_plugins' ) );
+t( 'Plugin: sospeso mcp-adapter', ! in_array( 'mcp-adapter/mcp-adapter.php', $f, true ) );
+t( 'Plugin: sospeso elementor-mcp', ! in_array( 'elementor-mcp/elementor-mcp.php', $f, true ) );
+t( 'Plugin: sospeso file singolo MCP_Tools.php', ! in_array( 'MCP_Tools.php', $f, true ) );
+t( 'Plugin: sospeso per nome (intestazione)', ! in_array( 'tools/tools.php', $f, true ) );
+t( 'Plugin: sospeso chi richiede mcp-adapter', ! in_array( 'needs/needs.php', $f, true ) );
+t( 'Plugin: Elementor resta', in_array( 'elementor/elementor.php', $f, true ) );
+t( 'Plugin: LiteSpeed resta', in_array( 'litespeed-cache/litespeed-cache.php', $f, true ) );
+t( 'Plugin: "wpmcp" non è la parola MCP, resta', in_array( 'wpmcp/wpmcp.php', $f, true ) );
+$saved = MCP_Switch_Plugins::preserve_active( array_merge( $f, array( 'nuovo/nuovo.php' ) ) );
+t( 'Plugin: salvataggio da OFF non disattiva i sospesi', in_array( 'mcp-adapter/mcp-adapter.php', $saved, true ) && in_array( 'needs/needs.php', $saved, true ) && in_array( 'nuovo/nuovo.php', $saved, true ) );
+update_option( 'mcp_switch_plugins_exclude', array( 'mcp-adapter/mcp-adapter.php' ) );
+$f = MCP_Switch_Plugins::filter_active( get_option( 'active_plugins' ) );
+t( 'Plugin: escluso a mano resta caricato', in_array( 'mcp-adapter/mcp-adapter.php', $f, true ) );
+t( 'Plugin: escluso il padre, il dipendente resta', in_array( 'needs/needs.php', $f, true ) );
+update_option( 'mcp_switch_plugins_exclude', array() );
+update_option( 'mcp_switch_plugins_include', array( 'litespeed-cache/litespeed-cache.php' ) );
+$f = MCP_Switch_Plugins::filter_active( get_option( 'active_plugins' ) );
+t( 'Plugin: aggiunto a mano viene sospeso', ! in_array( 'litespeed-cache/litespeed-cache.php', $f, true ) );
+update_option( 'mcp_switch_plugins_include', array() );
+update_option( 'mcp_switch_plugins_enabled', 1 );
+update_option( 'mcp_switch_plugins_failsafe', array( 't' => time(), 'msg' => 'x' ) );
+t( 'Plugin: failsafe disattiva la sospensione', ! MCP_Switch_Plugins::enabled() );
+delete_option( 'mcp_switch_plugins_failsafe' );
+t( 'Plugin: sospensione attiva di default', MCP_Switch_Plugins::enabled() );
 
 // Updater
 $src = file_get_contents( $file );
