@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       MCP Switch
  * Description:       Interruttore per l'accesso MCP. OFF di default: application password sospese e route REST MCP bloccate (403). ON temporaneo con spegnimento automatico.
- * Version:           1.2.0
+ * Version:           1.2.1
  * Requires at least: 6.9
  * Requires PHP:      8.0
  * Plugin URI:        https://github.com/virtualwayofme/mcp-switch
@@ -54,7 +54,7 @@ final class MCP_Switch {
 	const NONCE            = 'mcp_switch';
 	const PAGE             = 'mcp-switch';
 	const REST_NS          = 'mcp-switch/v1';
-	const VERSION          = '1.2.0'; // Deve coincidere con "Version:" nell'intestazione.
+	const VERSION          = '1.2.1'; // Deve coincidere con "Version:" nell'intestazione.
 	const ACTIONS          = array( 'on', 'extend', 'off', 'save', 'check', 'save_updates', 'save_plugins' );
 
 	public static function init(): void {
@@ -279,7 +279,7 @@ final class MCP_Switch {
 	 * Admin bar
 	 * ------------------------------------------------------------------ */
 
-	private static function action_url( string $do ): string {
+	public static function action_url( string $do ): string {
 		return wp_nonce_url(
 			add_query_arg(
 				array(
@@ -292,7 +292,7 @@ final class MCP_Switch {
 		);
 	}
 
-	private static function settings_url(): string {
+	public static function settings_url(): string {
 		return admin_url( 'options-general.php?page=' . self::PAGE );
 	}
 
@@ -1049,6 +1049,8 @@ final class MCP_Switch_Plugins {
 		add_action( 'activated_plugin', array( __CLASS__, 'scan' ) );
 		add_action( 'upgrader_process_complete', array( __CLASS__, 'scan' ) );
 		add_filter( 'plugin_row_meta', array( __CLASS__, 'row_meta' ), 10, 2 );
+		add_action( 'after_plugin_row', array( __CLASS__, 'notice_row' ), 10, 1 );
+		add_action( 'admin_head-plugins.php', array( __CLASS__, 'plugins_css' ) );
 	}
 
 	public static function enabled(): bool {
@@ -1252,18 +1254,78 @@ final class MCP_Switch_Plugins {
 
 	/* ---------- Admin ---------- */
 
+	private static function show_on_plugins_page( string $file ): bool {
+		return current_user_can( MCP_Switch::CAP ) && self::enabled() && in_array( $file, self::suspended_admin_list(), true );
+	}
+
+	/** Badge rosso/blu sotto la descrizione del plugin. */
 	public static function row_meta( $meta, $file ) {
-		if ( ! is_array( $meta ) || ! current_user_can( MCP_Switch::CAP ) || ! self::enabled() ) {
+		if ( ! is_array( $meta ) || ! self::show_on_plugins_page( (string) $file ) ) {
 			return $meta;
 		}
-		if ( in_array( $file, self::suspended_admin_list(), true ) ) {
-			$meta[] = '<span style="color:#d63638">' . esc_html(
-				MCP_Switch::is_on()
-					? 'MCP Switch: attivo ora, verrà sospeso quando MCP torna OFF'
-					: 'MCP Switch: sospeso (non caricato fuori dall\'admin) finché MCP è OFF'
-			) . '</span>';
-		}
+		$off    = ! MCP_Switch::is_on();
+		$meta[] = '<span class="mcp-switch-badge ' . ( $off ? 'is-off' : 'is-on' ) . '">'
+			. esc_html( $off ? 'Sospeso da MCP Switch' : 'MCP ON: caricato' ) . '</span>';
 		return $meta;
+	}
+
+	/** Riga di avviso sotto il plugin, come quelle degli aggiornamenti. */
+	public static function notice_row( $file ): void {
+		$file = (string) $file;
+		if ( ! self::show_on_plugins_page( $file ) ) {
+			return;
+		}
+		$table   = function_exists( '_get_list_table' ) ? _get_list_table( 'WP_Plugins_List_Table' ) : null;
+		$colspan = $table ? (int) $table->get_column_count() : 4;
+		$off     = ! MCP_Switch::is_on();
+
+		if ( $off ) {
+			$class = 'notice-error';
+			$text  = '<strong>Sospeso da MCP Switch.</strong> Resta attivo, ma il sito non lo carica finché MCP è OFF.';
+			$link  = MCP_Switch::forced_off()
+				? ''
+				: sprintf(
+					' <a href="%s">Attiva MCP per %d h</a> ·',
+					esc_url( MCP_Switch::action_url( 'on' ) ),
+					MCP_Switch::duration_hours()
+				);
+		} else {
+			$class = 'notice-info';
+			$text  = sprintf(
+				'<strong>MCP è ON:</strong> questo plugin è caricato. Verrà sospeso alle %s, quando MCP torna OFF.',
+				esc_html( wp_date( 'H:i', MCP_Switch::enabled_until() ) )
+			);
+			$link  = sprintf( ' <a href="%s">Disattiva MCP ora</a> ·', esc_url( MCP_Switch::action_url( 'off' ) ) );
+		}
+		$link .= sprintf( ' <a href="%s">Impostazioni</a>', esc_url( MCP_Switch::settings_url() . '#mcp-switch-plugins' ) );
+
+		printf(
+			'<tr class="plugin-update-tr active mcp-switch-row"><td colspan="%1$d" class="plugin-update colspanchange"><div class="update-message notice inline %2$s notice-alt"><p>%3$s%4$s</p></div></td></tr>',
+			$colspan, // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- int.
+			esc_attr( $class ),
+			$text, // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- testo fisso, parti variabili escapate sopra.
+			$link // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- URL escapati sopra.
+		);
+	}
+
+	/** Bordo rosso a sinistra delle righe sospese, al posto di quello blu degli attivi. */
+	public static function plugins_css(): void {
+		if ( ! current_user_can( MCP_Switch::CAP ) || ! self::enabled() ) {
+			return;
+		}
+		$color     = MCP_Switch::is_on() ? '#72aee6' : '#d63638';
+		$selectors = array();
+		foreach ( self::suspended_admin_list() as $file ) {
+			$attr        = 'tr[data-plugin="' . esc_attr( $file ) . '"]';
+			$selectors[] = '.plugins ' . $attr . ' th.check-column';
+			$selectors[] = '.plugins ' . $attr . ' + .mcp-switch-row td';
+		}
+		echo '<style>'
+			. '.mcp-switch-badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;font-weight:600;line-height:1.6}'
+			. '.mcp-switch-badge.is-off{background:#d63638;color:#fff}'
+			. '.mcp-switch-badge.is-on{background:#e5f5fa;color:#0a4b78}'
+			. ( $selectors ? implode( ',', $selectors ) . '{border-left:4px solid ' . esc_html( $color ) . ' !important}' : '' )
+			. '</style>';
 	}
 
 	private static function active_list(): array {
@@ -1319,7 +1381,7 @@ final class MCP_Switch_Plugins {
 		$requires  = is_array( $scan['requires'] ?? null ) ? $scan['requires'] : array();
 		usort( $active, static fn( $a, $b ) => ( in_array( $b, $suspended, true ) <=> in_array( $a, $suspended, true ) ) ?: strcasecmp( $a, $b ) );
 		?>
-		<h2>Plugin MCP</h2>
+		<h2 id="mcp-switch-plugins">Plugin MCP</h2>
 		<?php if ( is_array( $failsafe ) ) : ?>
 			<div class="notice notice-error inline"><p>
 				La sospensione si è disattivata da sola il <?php echo esc_html( wp_date( 'd/m/Y H:i', (int) ( $failsafe['t'] ?? 0 ) ) ); ?>
